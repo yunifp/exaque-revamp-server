@@ -85,7 +85,8 @@ exports.generateSitemap = async (req, res, next) => {
       "/kisah-pelanggan",
       "/blog",
       "/faq",
-      "/sistem-manajemen-antrian"
+      "/sistem-manajemen-antrian",
+      "/panduan-keandalan-antrean-ponsel"
     ];
 
     const pages = staticPaths.map(path => ({
@@ -220,7 +221,8 @@ exports.generateRssSitemap = async (req, res, next) => {
       "/kisah-pelanggan",
       "/blog",
       "/faq",
-      "/sistem-manajemen-antrian"
+      "/sistem-manajemen-antrian",
+      "/panduan-keandalan-antrean-ponsel"
     ];
 
     const pages = staticPaths.map(path => {
