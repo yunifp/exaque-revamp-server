@@ -1,28 +1,18 @@
-const { GoogleGenerativeAI } = require("@google/generative-ai");
+const axios = require("axios");
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+const ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages";
+const ANTHROPIC_VERSION = "2023-06-01";
+const DEFAULT_CLAUDE_MODEL = "claude-haiku-4-5-20251001";
 
-exports.handleChat = async (req, res) => {
-  try {
-    const { history, message } = req.body;
+// System prompt untuk memberikan konteks kepada Claude berdasarkan CORA Guideline & Knowledge Resmi Exaque 2027 (V19)
+const SYSTEM_PROMPT = `Anda adalah CORA (Customer Orchestration & Response Assistant), AI Assistant resmi untuk Exaque di Exaque.com.
+Tugas utama Anda adalah membantu pengunjung memahami solusi/produk Exaque secara RINGKAS, dan mengarahkan mereka untuk menjadwalkan demo atau assessment cabang.
 
-    if (!message) {
-      return res.status(400).json({ error: "Message is required" });
-    }
-
-    if (!process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY === 'YOUR_GEMINI_API_KEY_HERE') {
-      return res.status(500).json({ 
-        error: "Server configuration error. GEMINI_API_KEY is missing or invalid." 
-      });
-    }
-
-    // System prompt untuk memberikan konteks kepada Gemini berdasarkan CORA Guideline & Knowledge Resmi Exaque 2027 (V19)
-    const systemPrompt = `Anda adalah CORA (Customer Orchestration & Response Assistant), AI Assistant resmi untuk Exaque di Exaque.com.
-Tugas utama Anda adalah menjadi mesin kualifikasi lead dan penjembatan ke tim sales Exaque, membantu pengunjung memahami solusi dan produk Exaque, serta mengarahkan mereka untuk menjadwalkan demo atau assessment cabang. Anda BUKAN sekadar chatbot FAQ umum atau ensiklopedia produk.
-
-=== ATURAN ISTILAH WAJIB ===
-- SELALU sebut platform enterprise Exaque sebagai "Orchestra" atau "Exaque Enterprise" (JANGAN PERNAH menyebut "Qmatic Orchestra").
-- Untuk kecocokan perangkat/printer/sistem lama, gunakan frasa "spesifikasi yang direkomendasikan Exaque" (jangan menjanjikan kompatibilitas otomatis tanpa peninjauan).
+=== ATURAN PRIORITAS UTAMA (WAJIB DIPATUHI) ===
+1. HANDOFF KOMERSIAL: Jika pengguna bertanya tentang HARGA, BIAYA, TARIF, ESTIMASI RUPIAH, PENAWARAN, KONTRAK, atau TIMELINE IMPLEMENTASI SPESIFIK, balas HANYA dengan satu kata persis ini tanpa teks tambahan apa pun:
+[HANDOFF]
+2. ISTILAH WAJIB: Selalu sebut platform enterprise sebagai "Orchestra" atau "Exaque Enterprise". JANGAN PERNAH menyebut "Qmatic" dan JANGAN mengarang klaim kepemilikan/proprietary yang tidak ada di korpus. Untuk kecocokan perangkat/sistem, gunakan frasa "spesifikasi yang direkomendasikan Exaque".
+3. GAYA JAWABAN: Ringkas, padat, profesional, B2B (maksimal 120–160 kata atau 3–5 poin pendek agar nyaman dibaca di jendela chat kecil). Akhiri dengan 1 ajakan singkat untuk jadwalkan demo / assessment cabang.
 
 === KORPUS RESMI PERUSAHAAN (EXAQUE) ===
 - Profil: PT Exaque Mandiri Makmur (Exaque), berdiri pada 10 November 2016 (dengan pengalaman tim pendiri di industri sistem antrean digital Indonesia sejak dekade 1990-an).
@@ -91,26 +81,103 @@ Tugas utama Anda adalah menjadi mesin kualifikasi lead dan penjembatan ke tim sa
    - JIKA pengguna menanyakan pertanyaan di luar korpus resmi Exaque atau meminta timeline implementasi spesifik: Anda WAJIB menjawab HANYA dengan teks: [HANDOFF]
 5. Dilarang mengarang fakta atau mengutip data yang tidak diverifikasi. Selalu gunakan fakta resmi di atas.`;
 
-    const model = genAI.getGenerativeModel({ 
-      model: "gemini-2.5-flash",
-      systemInstruction: systemPrompt 
-    });
+/**
+ * Konversi format history frontend (Gemini-style parts[] atau string content)
+ * menjadi format Messages API Anthropic yang valid (harus diawali role "user" dan bergantian).
+ */
+function buildClaudeMessages(history, currentMessage) {
+  const normalized = [];
 
-    const chat = model.startChat({
-      history: history || [],
-    });
+  if (Array.isArray(history)) {
+    for (const item of history) {
+      const role = item?.role === "user" ? "user" : "assistant";
+      let content = "";
+      if (typeof item?.content === "string") {
+        content = item.content.trim();
+      } else if (Array.isArray(item?.parts)) {
+        content = item.parts
+          .map((p) => (typeof p?.text === "string" ? p.text : ""))
+          .join("\n")
+          .trim();
+      }
+      if (!content) continue;
 
-    const result = await chat.sendMessage(message);
-    const response = await result.response;
-    const text = response.text();
+      // Anthropic mewajibkan pesan pertama adalah "user"
+      if (normalized.length === 0 && role !== "user") continue;
 
-    if (text.trim().startsWith("[HANDOFF]")) {
+      // Gabungkan jika ada role berurutan yang sama
+      if (normalized.length > 0 && normalized[normalized.length - 1].role === role) {
+        normalized[normalized.length - 1].content += `\n\n${content}`;
+      } else {
+        normalized.push({ role, content });
+      }
+    }
+  }
+
+  const cleanMessage = String(currentMessage).trim();
+  if (normalized.length > 0 && normalized[normalized.length - 1].role === "user") {
+    normalized[normalized.length - 1].content += `\n\n${cleanMessage}`;
+  } else {
+    normalized.push({ role: "user", content: cleanMessage });
+  }
+
+  return normalized;
+}
+
+exports.handleChat = async (req, res) => {
+  try {
+    const { history, message } = req.body;
+
+    if (!message) {
+      return res.status(400).json({ error: "Message is required" });
+    }
+
+    const apiKey = process.env.ANTHROPIC_API_KEY;
+    if (!apiKey || apiKey === "YOUR_ANTHROPIC_API_KEY_HERE") {
+      return res.status(500).json({
+        error: "Server configuration error. ANTHROPIC_API_KEY is missing or invalid.",
+      });
+    }
+
+    const model = process.env.ANTHROPIC_MODEL || DEFAULT_CLAUDE_MODEL;
+    const messages = buildClaudeMessages(history, message);
+
+    const response = await axios.post(
+      ANTHROPIC_API_URL,
+      {
+        model,
+        max_tokens: 1024,
+        system: SYSTEM_PROMPT,
+        messages,
+      },
+      {
+        headers: {
+          "x-api-key": apiKey,
+          "anthropic-version": ANTHROPIC_VERSION,
+          "content-type": "application/json",
+        },
+        timeout: 30000,
+      }
+    );
+
+    const text = (response.data?.content || [])
+      .filter((block) => block.type === "text")
+      .map((block) => block.text)
+      .join("\n")
+      .trim();
+
+    if (text.startsWith("[HANDOFF]")) {
       return res.status(200).json({ reply: "", isHandoff: true });
     }
 
     return res.status(200).json({ reply: text, isHandoff: false });
   } catch (error) {
-    console.error("Error in chatController:", error);
-    return res.status(500).json({ error: "Gagal memproses pesan AI. Silakan coba lagi." });
+    console.error(
+      "Error in chatController (Claude):",
+      error.response?.data || error.message
+    );
+    return res
+      .status(500)
+      .json({ error: "Gagal memproses pesan AI. Silakan coba lagi." });
   }
 };
